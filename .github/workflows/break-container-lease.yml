@@ -1,3 +1,4 @@
+
 name: Break Azure Blob Container Lease
 
 on:
@@ -8,18 +9,22 @@ on:
         required: true
         type: string
         default: "6717d4f6-3a6e-4188-b2b8-d91c4de6e2e4"
+
       resource_group:
-        description: Resource Group containing the Storage Account (used to identify the target scope)
+        description: Resource Group containing the Storage Account
         required: true
         type: string
+
       storage_account:
         description: Storage Account name
         required: true
         type: string
+
       container_name:
         description: Exact Blob Container name whose lease should be inspected
         required: true
         type: string
+
       confirmation:
         description: First inspect only. Choose BREAK only after reviewing the inspection run.
         required: true
@@ -36,13 +41,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+
+  # --------------------------------------------------
+  # JOB 1: Inspect the container lease
+  # --------------------------------------------------
+
   inspect:
     name: Inspect target Blob Container lease
     runs-on: ubuntu-latest
+
     outputs:
       lease_state: ${{ steps.inspect.outputs.lease_state }}
       lease_status: ${{ steps.inspect.outputs.lease_status }}
       should_break: ${{ steps.inspect.outputs.should_break }}
+
     steps:
       - name: Login to Azure using Service Principal
         uses: azure/login@v2
@@ -64,43 +76,56 @@ jobs:
           RESOURCE_GROUP: ${{ inputs.resource_group }}
           STORAGE_ACCOUNT: ${{ inputs.storage_account }}
           CONTAINER_NAME: ${{ inputs.container_name }}
+
         run: |
           set -euo pipefail
 
           az account set --subscription "$SUBSCRIPTION_ID"
+
           echo "Connected subscription:"
           az account show --query '{name:name,id:id}' -o table
 
-          # Query the Blob data plane using Microsoft Entra ID authentication.
-          # No storage account key or SAS token is placed in the workflow.
+          # Retrieve container properties using Entra ID authentication.
           az storage container show \
             --account-name "$STORAGE_ACCOUNT" \
             --name "$CONTAINER_NAME" \
             --auth-mode login \
             --output json > container-before.json
 
-          lease_state="$(jq -r '.properties.leaseState // .leaseState // "unknown"' container-before.json | tr '[:upper:]' '[:lower:]')"
-          lease_status="$(jq -r '.properties.leaseStatus // .leaseStatus // "unknown"' container-before.json | tr '[:upper:]' '[:lower:]')"
-          lease_duration="$(jq -r '.properties.leaseDuration // .leaseDuration // "unknown"' container-before.json)"
+          # Azure CLI returns lease information inside properties.lease.
+          lease_state="$(jq -r '.properties.lease.state // .leaseState // "unknown"' container-before.json | tr '[:upper:]' '[:lower:]')"
+
+          lease_status="$(jq -r '.properties.lease.status // .leaseStatus // "unknown"' container-before.json | tr '[:upper:]' '[:lower:]')"
+
+          lease_duration="$(jq -r '.properties.lease.duration // .leaseDuration // "unknown"' container-before.json)"
+
           last_modified="$(jq -r '.properties.lastModified // .lastModified // "unknown"' container-before.json)"
 
+          echo "Lease state: $lease_state"
+          echo "Lease status: $lease_status"
+
+          # Decide whether a lease break is required.
           case "$lease_state" in
-            leased|expired) should_break=true ;;
-            breaking)       should_break=false ;;
-            broken|available) should_break=false ;;
+            leased|expired)
+              should_break=true
+              ;;
+            breaking|broken|available)
+              should_break=false
+              ;;
             *)
-              echo "::error::Could not determine the container lease state safely (state: $lease_state). Check CLI output and permissions."
+              echo "::error::Could not determine container lease state safely: $lease_state"
               cat container-before.json
               exit 1
               ;;
           esac
 
+          # GitHub Actions summary.
           {
             echo "## Target container"
-            echo "- Subscription: \`$SUBSCRIPTION_ID\`"
-            echo "- Resource group: \`$RESOURCE_GROUP\`"
-            echo "- Storage account: \`$STORAGE_ACCOUNT\`"
-            echo "- Blob container: \`$CONTAINER_NAME\`"
+            echo "- Subscription: $SUBSCRIPTION_ID"
+            echo "- Resource group: $RESOURCE_GROUP"
+            echo "- Storage account: $STORAGE_ACCOUNT"
+            echo "- Container: $CONTAINER_NAME"
             echo ""
             echo "## Lease inspection"
             echo "| Property | Value |"
@@ -109,25 +134,31 @@ jobs:
             echo "| Lease status | $lease_status |"
             echo "| Lease duration | $lease_duration |"
             echo "| Last modified | $last_modified |"
+            echo "| Break required | $should_break |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "lease_state=$lease_state" >> "$GITHUB_OUTPUT"
-          echo "lease_status=$lease_status" >> "$GITHUB_OUTPUT"
-          echo "should_break=$should_break" >> "$GITHUB_OUTPUT"
+          # Pass results to subsequent jobs.
+          {
+            echo "lease_state=$lease_state"
+            echo "lease_status=$lease_status"
+            echo "should_break=$should_break"
+          } >> "$GITHUB_OUTPUT"
 
-          echo "Container: $CONTAINER_NAME"
-          echo "Lease state: $lease_state"
-          echo "Lease status: $lease_status"
-          echo "Lease duration: $lease_duration"
-          echo "Break required: $should_break"
+  # --------------------------------------------------
+  # JOB 2: Break the lease after approval
+  # --------------------------------------------------
 
   break_lease:
     name: Approve and break container lease
     needs: inspect
+
     if: ${{ inputs.confirmation == 'BREAK' && needs.inspect.outputs.should_break == 'true' }}
+
     runs-on: ubuntu-latest
+
     environment:
       name: azure-container-lease-approval
+
     steps:
       - name: Login to Azure using Service Principal
         uses: azure/login@v2
@@ -147,11 +178,14 @@ jobs:
           SUBSCRIPTION_ID: ${{ inputs.subscription_id }}
           STORAGE_ACCOUNT: ${{ inputs.storage_account }}
           CONTAINER_NAME: ${{ inputs.container_name }}
+
         run: |
           set -euo pipefail
+
           az account set --subscription "$SUBSCRIPTION_ID"
 
-          echo "Breaking lease for container '$CONTAINER_NAME' in account '$STORAGE_ACCOUNT'."
+          echo "Breaking lease for container '$CONTAINER_NAME'."
+
           az storage container lease break \
             --account-name "$STORAGE_ACCOUNT" \
             --container-name "$CONTAINER_NAME" \
@@ -160,30 +194,38 @@ jobs:
             --only-show-errors
 
           echo "Lease break request submitted."
-          echo "- Lease break request submitted for \`$STORAGE_ACCOUNT/$CONTAINER_NAME\`." >> "$GITHUB_STEP_SUMMARY"
 
+          echo "Lease break request submitted for $STORAGE_ACCOUNT/$CONTAINER_NAME." >> "$GITHUB_STEP_SUMMARY"
+
+      # Verify the lease break.
       - name: Verify lease is no longer active
         shell: bash
         env:
           SUBSCRIPTION_ID: ${{ inputs.subscription_id }}
           STORAGE_ACCOUNT: ${{ inputs.storage_account }}
           CONTAINER_NAME: ${{ inputs.container_name }}
+
         run: |
           set -euo pipefail
+
           az account set --subscription "$SUBSCRIPTION_ID"
 
           verified=false
+
           for attempt in $(seq 1 30); do
+
             az storage container show \
               --account-name "$STORAGE_ACCOUNT" \
               --name "$CONTAINER_NAME" \
               --auth-mode login \
               --output json > container-after.json
 
-            state="$(jq -r '.properties.leaseState // .leaseState // "unknown"' container-after.json | tr '[:upper:]' '[:lower:]')"
-            status="$(jq -r '.properties.leaseStatus // .leaseStatus // "unknown"' container-after.json | tr '[:upper:]' '[:lower:]')"
+            # Correct JSON paths: properties.lease.state and properties.lease.status.
+            state="$(jq -r '.properties.lease.state // .leaseState // "unknown"' container-after.json | tr '[:upper:]' '[:lower:]')"
 
-            echo "Verification attempt $attempt: leaseState=$state, leaseStatus=$status"
+            status="$(jq -r '.properties.lease.status // .leaseStatus // "unknown"' container-after.json | tr '[:upper:]' '[:lower:]')"
+
+            echo "Verification attempt $attempt: state=$state, status=$status"
 
             if [[ "$state" == "broken" || "$state" == "available" || "$status" == "unlocked" ]]; then
               verified=true
@@ -197,6 +239,7 @@ jobs:
             fi
 
             sleep 2
+
           done
 
           if [[ "$verified" != "true" ]]; then
@@ -206,33 +249,55 @@ jobs:
 
           {
             echo "## Result"
-            echo "<badge>Not applicable</badge>"
             echo "Lease successfully broken and verified."
-            echo "- Final lease state: \`$state\`"
-            echo "- Final lease status: \`$status\`"
+            echo "- Final lease state: $state"
+            echo "- Final lease status: $status"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------
+  # JOB 3: Inspection-only result
+  # --------------------------------------------------
 
   inspect_only:
     name: Inspection complete (no lease operation requested)
     needs: inspect
+
     if: ${{ inputs.confirmation != 'BREAK' }}
+
     runs-on: ubuntu-latest
+
     steps:
       - name: Report inspection-only result
         run: |
           echo "Inspection completed. No lease was broken."
           echo "Inspection completed. No lease was broken." >> "$GITHUB_STEP_SUMMARY"
 
+  # --------------------------------------------------
+  # JOB 4: No lease break required
+  # --------------------------------------------------
+
   no_break_needed:
     name: No active lease break required
     needs: inspect
+
     if: ${{ inputs.confirmation == 'BREAK' && needs.inspect.outputs.should_break != 'true' }}
+
     runs-on: ubuntu-latest
+
     steps:
       - name: Report current lease state
         env:
           LEASE_STATE: ${{ needs.inspect.outputs.lease_state }}
           LEASE_STATUS: ${{ needs.inspect.outputs.lease_status }}
+
         run: |
-          echo "No break operation was performed. Current state: $LEASE_STATE; status: $LEASE_STATUS."
-          echo "No break operation was performed. Current state: $LEASE_STATE; status: $LEASE_STATUS." >> "$GITHUB_STEP_SUMMARY"
+          echo "No break operation was performed."
+          echo "Current lease state: $LEASE_STATE"
+          echo "Current lease status: $LEASE_STATUS"
+
+          {
+            echo "## Result"
+            echo "No lease break was necessary."
+            echo "- Lease state: $LEASE_STATE"
+            echo "- Lease status: $LEASE_STATUS"
+          } >> "$GITHUB_STEP_SUMMARY"
