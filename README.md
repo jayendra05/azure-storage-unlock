@@ -1,35 +1,27 @@
 # Azure Storage Account Unlock
 
-A manually triggered GitHub Actions workflow that inspects Azure management locks affecting one Storage Account and, after an explicit request and GitHub Environment approval, removes the selected lock resources at their **original scopes**.
+This repository contains a manually triggered GitHub Actions workflow that inspects management locks affecting one Azure Storage Account and, after an explicit request and protected-environment approval, removes selected locks at their original scopes.
 
-## What it does
+## Authentication
 
-- Uses Azure CLI and `azure/login@v2`.
-- Uses GitHub OIDC (federated identity); no client secret is required.
-- Accepts subscription ID, resource group, Storage Account, and optional exact lock name.
-- Inspects locks at the Storage Account, its Resource Group, and its Subscription.
-- Reports lock name, type, scope, and notes in the GitHub Actions run summary.
-- Only selects `CanNotDelete` and `ReadOnly` locks at those exact scopes.
-- Deletes the lock resource ID, which means an inherited lock is deleted at its original parent scope.
-- Verifies that every selected lock is gone.
+This version uses Azure Service Principal authentication with a client secret stored in GitHub Actions Secrets. It does not use OIDC or federated credentials.
 
-## Important behavior
+Create these GitHub repository secrets:
 
-- Leave `Lock Name` blank to select **all applicable locks** found at the three inspected scopes. A subscription-level lock can affect many resources, not just this Storage Account. Review the summary carefully.
-- Enter an exact lock name to limit the operation to that one name.
-- Choose `NO - inspect only` for a non-destructive inspection.
-- Choose `REMOVE` to request deletion. The removal job also waits for approval from a reviewer configured on the `azure-lock-approval` GitHub Environment.
-- This workflow does not remove locks at unrelated child-resource scopes.
-- A lock can still prevent changes even if another lock was removed. Run inspection again after removal.
+- `AZURE_CLIENT_ID` — Entra application (client) ID.
+- `AZURE_TENANT_ID` — Entra directory (tenant) ID.
+- `AZURE_CLIENT_SECRET` — newly generated client secret **Value**, not Secret ID.
 
-## Files
+Never put the secret in YAML, README files, workflow inputs, or commits. Revoke any previously exposed secret and generate a fresh one.
 
-- `.github/workflows/unlock-storage.yml` — complete workflow.
-- `SETUP-GUIDE.md` — step-by-step setup for a first-time GitHub user.
+## Workflow
 
-Start with `SETUP-GUIDE.md`. Do not add Azure credentials to any file in this repository.
+1. Manually trigger `Unlock Azure Storage Account`.
+2. Enter subscription ID, resource group, Storage Account, optional lock name.
+3. First select `NO - inspect only` and review the run summary.
+4. For deletion, rerun with `REMOVE`. The deletion job waits for approval through the `azure-lock-approval` GitHub Environment.
+5. The workflow verifies that selected locks are gone.
 
+A blank lock name selects all applicable `CanNotDelete` and `ReadOnly` locks found affecting the Storage Account at its own, Resource Group, or Subscription scope. Parent-scope locks are deleted using their original lock resource IDs.
 
-## Preconfigured Azure subscription
-
-The manual Subscription ID input is pre-filled with the Azure for Students subscription ID supplied for this setup: `6717d4f6-3a6e-4188-b2b8-d91c4de6e2e4`. The Application (client) ID and Tenant ID remain GitHub Actions secrets; no client secret is used.
+See `SETUP-GUIDE.md` for complete instructions and `azure-role-definition.json` for the custom Azure role definition.
