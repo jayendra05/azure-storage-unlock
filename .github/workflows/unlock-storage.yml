@@ -1,0 +1,217 @@
+name: Unlock Azure Storage Account
+
+on:
+  workflow_dispatch:
+    inputs:
+      subscription_id:
+        description: Azure Subscription ID (pre-filled with your Azure for Students subscription)
+        required: true
+        type: string
+        default: "6717d4f6-3a6e-4188-b2b8-d91c4de6e2e4"
+      resource_group:
+        description: Resource Group containing the Storage Account
+        required: true
+        type: string
+      storage_account:
+        description: Storage Account name
+        required: true
+        type: string
+      lock_name:
+        description: Exact lock name (leave blank to target every applicable lock discovered)
+        required: false
+        type: string
+      confirm_removal:
+        description: Type REMOVE to request deletion (anything else is a dry run)
+        required: true
+        type: choice
+        options:
+          - "NO - inspect only"
+          - "REMOVE"
+
+permissions:
+  contents: read
+  id-token: write
+
+# Avoid two operators changing locks for the same repository simultaneously.
+concurrency:
+  group: azure-storage-unlock
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Inspect Storage Account and applicable locks
+    runs-on: ubuntu-latest
+    outputs:
+      lock_ids: ${{ steps.inspect.outputs.lock_ids }}
+      lock_count: ${{ steps.inspect.outputs.lock_count }}
+    steps:
+      - name: Sign in to Azure using GitHub OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      - name: Inspect target and discover locks at all parent scopes
+        id: inspect
+        shell: bash
+        env:
+          SUBSCRIPTION_ID: ${{ inputs.subscription_id }}
+          RESOURCE_GROUP: ${{ inputs.resource_group }}
+          STORAGE_ACCOUNT: ${{ inputs.storage_account }}
+          LOCK_NAME: ${{ inputs.lock_name }}
+        run: |
+          set -euo pipefail
+
+          echo "## Azure target" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Subscription: \`$SUBSCRIPTION_ID\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Resource group: \`$RESOURCE_GROUP\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Storage account: \`$STORAGE_ACCOUNT\`" >> "$GITHUB_STEP_SUMMARY"
+
+          az account set --subscription "$SUBSCRIPTION_ID"
+          az account show --query '{name:name,id:id,tenantId:tenantId}' -o table
+
+          # Confirm that the requested Storage Account exists in this resource group.
+          ACCOUNT_ID="$(az storage account show \
+            --name "$STORAGE_ACCOUNT" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query id -o tsv)"
+          if [[ -z "$ACCOUNT_ID" || "$ACCOUNT_ID" == "None" ]]; then
+            echo "::error::Storage Account was not found. Check the subscription, resource group, and account name."
+            exit 1
+          fi
+
+          RG_SCOPE="/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP"
+          SUB_SCOPE="/subscriptions/$SUBSCRIPTION_ID"
+
+          # Azure CLI's resource-scoped lock list includes locks inherited from
+          # the Resource Group and Subscription. Derive each lock's true scope
+          # from its lock resource ID, then retain only the three relevant scopes.
+          az lock list \
+            --resource "$STORAGE_ACCOUNT" \
+            --resource-type "Microsoft.Storage/storageAccounts" \
+            --resource-group "$RESOURCE_GROUP" \
+            --output json |
+            jq --arg account "$ACCOUNT_ID" --arg rg "$RG_SCOPE" --arg sub "$SUB_SCOPE" '
+              [
+                .[] |
+                select(.level == "CanNotDelete" or .level == "ReadOnly") |
+                . as $lock |
+                ($lock.id | sub("/providers/Microsoft.Authorization/locks/[^/]+$"; "")) as $lockScope |
+                select($lockScope == $account or $lockScope == $rg or $lockScope == $sub) |
+                . + {scope: $lockScope}
+              ] | unique_by(.id)
+            ' > locks-all.json
+
+          if [[ -n "$LOCK_NAME" ]]; then
+            jq --arg name "$LOCK_NAME" '[.[] | select(.name == $name)]' locks-all.json > locks-selected.json
+          else
+            cp locks-all.json locks-selected.json
+          fi
+
+          echo "## Applicable management locks" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$(jq 'length' locks-selected.json)" -eq 0 ]]; then
+            echo "No applicable CanNotDelete or ReadOnly locks matched the request." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| Lock name | Type | Scope | Notes |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+            jq -r '.[] | "| \(.name) | \(.level) | \(.scope) | \((.notes // "") | gsub("[|\\r\\n]"; " ")) |"' locks-selected.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Output only lock resource IDs, not credentials or other sensitive data.
+          ids="$(jq -c '[.[].id]' locks-selected.json)"
+          count="$(jq 'length' locks-selected.json)"
+          echo "lock_ids=$ids" >> "$GITHUB_OUTPUT"
+          echo "lock_count=$count" >> "$GITHUB_OUTPUT"
+
+          echo ""
+          echo "Discovered $count applicable lock(s)."
+          cat locks-selected.json | jq -r '.[] | "Name: \(.name)\nType: \(.level)\nScope: \(.scope)\nNotes: \(.notes // "(none)")\nID: \(.id)\n"'
+
+  remove:
+    name: Approve and remove selected locks
+    needs: discover
+    if: ${{ inputs.confirm_removal == 'REMOVE' && needs.discover.outputs.lock_count != '0' }}
+    runs-on: ubuntu-latest
+    # Configure this environment with required reviewers in repository Settings.
+    environment:
+      name: azure-lock-approval
+    steps:
+      - name: Sign in to Azure using GitHub OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ inputs.subscription_id }}
+
+      - name: Remove only the discovered lock resources
+        shell: bash
+        env:
+          SUBSCRIPTION_ID: ${{ inputs.subscription_id }}
+          LOCK_IDS: ${{ needs.discover.outputs.lock_ids }}
+        run: |
+          set -euo pipefail
+          az account set --subscription "$SUBSCRIPTION_ID"
+
+          echo "## Removal operation" >> "$GITHUB_STEP_SUMMARY"
+          echo "The following lock resource IDs were selected by the discovery job:" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$LOCK_IDS" | jq -r '.[]' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          mapfile -t ids < <(printf '%s\n' "$LOCK_IDS" | jq -r '.[]')
+          if [[ "${#ids[@]}" -eq 0 ]]; then
+            echo "::error::No lock IDs were passed to the removal job."
+            exit 1
+          fi
+
+          for lock_id in "${ids[@]}"; do
+            echo "Deleting lock at its original scope: $lock_id"
+            az lock delete --ids "$lock_id" --only-show-errors
+          done
+
+      - name: Verify every selected lock is gone
+        shell: bash
+        env:
+          SUBSCRIPTION_ID: ${{ inputs.subscription_id }}
+          RESOURCE_GROUP: ${{ inputs.resource_group }}
+          STORAGE_ACCOUNT: ${{ inputs.storage_account }}
+          LOCK_IDS: ${{ needs.discover.outputs.lock_ids }}
+        run: |
+          set -euo pipefail
+          az account set --subscription "$SUBSCRIPTION_ID"
+          mapfile -t ids < <(printf '%s\n' "$LOCK_IDS" | jq -r '.[]')
+
+          failed=0
+          for lock_id in "${ids[@]}"; do
+            remaining="$(az lock list \
+              --resource "$STORAGE_ACCOUNT" \
+              --resource-type "Microsoft.Storage/storageAccounts" \
+              --resource-group "$RESOURCE_GROUP" \
+              --query "[?id=='$lock_id'] | length(@)" -o tsv)"
+            if [[ "$remaining" != "0" ]]; then
+              echo "::error::Verification failed: lock still exists: $lock_id"
+              failed=1
+            else
+              echo "Verified removed: $lock_id"
+              echo "- Verified removed: \`$lock_id\`" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          if [[ "$failed" -ne 0 ]]; then
+            echo "::error::One or more locks could not be verified as removed."
+            exit 1
+          fi
+          echo "## Result" >> "$GITHUB_STEP_SUMMARY"
+          echo "All selected locks were successfully removed and verified." >> "$GITHUB_STEP_SUMMARY"
+
+  inspect_only:
+    name: Inspection complete (no deletion requested)
+    needs: discover
+    if: ${{ inputs.confirm_removal != 'REMOVE' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain dry-run result
+        run: |
+          echo "No locks were deleted. To request deletion, run the workflow again and choose REMOVE."
+          echo "No locks were deleted. To request deletion, run the workflow again and choose REMOVE." >> "$GITHUB_STEP_SUMMARY"

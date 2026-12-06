@@ -1,0 +1,17 @@
+{
+  "Name": "Storage Lock Operator - Limited",
+  "IsCustom": true,
+  "Description": "Read Storage Accounts and resource groups; read and delete Azure management locks.",
+  "Actions": [
+    "Microsoft.Storage/storageAccounts/read",
+    "Microsoft.Resources/subscriptions/resourceGroups/read",
+    "Microsoft.Authorization/locks/read",
+    "Microsoft.Authorization/locks/delete"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/6717d4f6-3a6e-4188-b2b8-d91c4de6e2e4"
+  ]
+}
