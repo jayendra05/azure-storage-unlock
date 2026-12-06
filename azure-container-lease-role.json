@@ -1,0 +1,15 @@
+{
+  "Name": "Storage Container Lease Breaker - Limited",
+  "IsCustom": true,
+  "Description": "Read a Blob container's properties and break its lease. Assign at the individual container scope.",
+  "Actions": [
+    "Microsoft.Storage/storageAccounts/blobServices/containers/read",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/lease/action"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": [
+    "/subscriptions/YOUR-SUBSCRIPTION-ID"
+  ]
+}

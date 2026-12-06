@@ -1,27 +1,40 @@
-# Azure Storage Account Unlock
+# Azure Blob Container Lease Break
 
-This repository contains a manually triggered GitHub Actions workflow that inspects management locks affecting one Azure Storage Account and, after an explicit request and protected-environment approval, removes selected locks at their original scopes.
+This GitHub Actions project inspects and, after explicit confirmation plus protected-environment approval, breaks the lease on one named Azure Blob Storage container.
+
+This is **not** an Azure Resource Manager management-lock remover. It operates on the Blob data plane using `az storage container lease break`.
+
+## Workflow inputs
+
+- Subscription ID (pre-filled with the subscription supplied by the repository owner; verify before running)
+- Resource Group (for target identification and role-assignment scope)
+- Storage Account name
+- Exact Blob Container name
+- Confirmation: `NO - inspect only` or `BREAK`
+
+The workflow inspects the lease state first. It only attempts a break when the state is `leased` or `expired`. If the state is `breaking`, `broken`, or `available`, it reports that no break operation is needed.
 
 ## Authentication
 
-This version uses Azure Service Principal authentication with a client secret stored in GitHub Actions Secrets. It does not use OIDC or federated credentials.
+Uses a service principal client secret stored in GitHub Actions Secrets:
 
-Create these GitHub repository secrets:
+- `AZURE_CLIENT_ID`
+- `AZURE_TENANT_ID`
+- `AZURE_CLIENT_SECRET`
 
-- `AZURE_CLIENT_ID` — Entra application (client) ID.
-- `AZURE_TENANT_ID` — Entra directory (tenant) ID.
-- `AZURE_CLIENT_SECRET` — newly generated client secret **Value**, not Secret ID.
+Never commit a client secret. Revoke any previously exposed secret and create a new one.
 
-Never put the secret in YAML, README files, workflow inputs, or commits. Revoke any previously exposed secret and generate a fresh one.
+## Required Blob data permission
 
-## Workflow
+The identity needs permission to read the target container and perform the container lease action. The included custom role grants:
 
-1. Manually trigger `Unlock Azure Storage Account`.
-2. Enter subscription ID, resource group, Storage Account, optional lock name.
-3. First select `NO - inspect only` and review the run summary.
-4. For deletion, rerun with `REMOVE`. The deletion job waits for approval through the `azure-lock-approval` GitHub Environment.
-5. The workflow verifies that selected locks are gone.
+- `Microsoft.Storage/storageAccounts/blobServices/containers/read`
+- `Microsoft.Storage/storageAccounts/blobServices/containers/lease/action`
 
-A blank lock name selects all applicable `CanNotDelete` and `ReadOnly` locks found affecting the Storage Account at its own, Resource Group, or Subscription scope. Parent-scope locks are deleted using their original lock resource IDs.
+Assign the custom role at the **individual container scope** if possible. See `SETUP-GUIDE.md`.
 
-See `SETUP-GUIDE.md` for complete instructions and `azure-role-definition.json` for the custom Azure role definition.
+## Files
+
+- `.github/workflows/break-container-lease.yml` — workflow
+- `SETUP-GUIDE.md` — beginner setup and usage instructions
+- `azure-container-lease-role.json` — least-privilege custom role template
